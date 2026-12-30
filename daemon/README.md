@@ -6,26 +6,26 @@ Speaks CASTv2 directly to the device over TLS on your LAN, serves media from
 local storage over HTTP, aggressively maintains the connection, and **refuses to
 send a LOAD it can predict will fail.**
 
-Built for a rooted Pixel running Termux, pointed at a Chromecast Ultra.
+The Android APK embeds the daemon. The standalone Python entry point also supports desktop and Termux environments.
 
----
+## Receiver and playback languages
 
-## What "outside Google Home" actually means
+CastCast controls a configured Chromecast directly over CASTv2. Its configured launch target is Shaka Demo `07AEE832`. Local media is served from the phone. For Prime Video, the receiver loads a proxied DASH manifest and fetches video segments from the provider. Receiver firmware, the hosted receiver and online services remain dependencies. Using the language controls requires no switch to another sender app.
 
-You cannot sever the device from Google entirely, and this project does not try.
-The Ultra phones home at boot, and the initial setup handshake is a cryptographic
-exchange with Google's servers that is not worth fighting. What *is* achievable
-is that **once the device is set up, nothing in the playback path touches
-Google**:
+Under **Playback languages**, choose audio and subtitles independently and press **Save for next cast**. For Japanese dialogue with English captions choose Japanese and English. The defaults persist on the daemon. Each new Prime episode uses the saved choices at load time. Local queues take a snapshot when built. Explicit preflight selections override defaults when casting a single file.
 
-| Concern | How castcast handles it |
-|---|---|
-| Receiver app | Launches `CC1AD845`, the stock Default Media Receiver. Public app ID, no developer registration, no custom receiver hosted on Google's CDN. |
-| Where the bytes come from | Our own HTTP server on the phone. The device pulls over the LAN. Nothing is uploaded anywhere. |
-| Discovery | mDNS on the local link, or a pinned static IP. No cloud device registry. |
-| Control | A direct TLS socket to port 8009. No Home app, no Cast SDK, no Google account. |
+- Both defaults start in English unless a supported `default_language` is configured. The proxy selects the requested audio for each period, then English, then the first identifiable language. It retains unlabelled or ambiguous audio groups. An unavailable subtitle language leaves no automatically selected text ID.
+- Saving sends no command to the live player. Use the existing subtitle drawer for manual text changes. To hear a different dub on the current title, save the new preference and cast the title again.
+- A local file with several audio tracks can require a temporary copy of the video stream. Allow storage for that copy. Unsupported audio may be converted to AAC. Language selection never re-encodes video or burns in text.
+- To return to the original language defaults, save English for both choices. Older daemons lack the settings panel.
 
-The one unavoidable dependency is that the receiver firmware itself is Google's.
+### Chromecast Ultra device checklist
+
+1. Establish a known-good Prime UHD title with English defaults. Check actual output on the TV or AVR and confirm that playback controls respond.
+2. Save Japanese audio with English subtitles while playing. Verify that playback and controls continue. Cast a bilingual episode, confirm spoken dialogue and visible captions, then seek both directions.
+3. Try a Japanese-only episode with English audio requested. Verify that audio remains audible. Advance to the next episode and check that subtitles follow it.
+4. Cast a local dual-audio HEVC file and select each stream in turn. Check HDR output and subtitle timing. Test reconnection separately with a disposable session.
+5. Record the receiver app, title, observed audio, subtitle role, TV output mode and any stalls. The presence of a 2160p representation alone cannot establish actual HDMI output.
 
 ## Design, and where it came from
 

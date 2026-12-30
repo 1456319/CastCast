@@ -35,6 +35,9 @@ When adding a new feature or file, determine its placement using the following a
 ### HTTP Routes
 | Method | Path | Request Schema | Response Schema | Error Codes | Daemon Owner | Frontend Wrapper | Test |
 |---|---|---|---|---|---|---|---|
+| GET | `/status` | — | `languages: {audio, subtitles, choices}` | 500 | `service.py` | `daemon.status` | `test_playback_languages.py` |
+| POST | `/languages` | `{audio, subtitles}` from the choices in status | Saved pair and choices | 400 invalid, 500 write failure | `api.py` and `service.py` | `daemon.setLanguages` | `test_playback_languages.py` |
+| POST | `/cast` | Optional local `audio_index` and `subtitle_index` from preflight | Casting result or error for unavailable selections | See response error | `service.py` | `daemon.cast` | `test_playback_languages.py` |
 | POST | `/new_queue/add` | ... | ... | ... | `api.py` | `daemon.ts` | ... |
 | GET | `/diagnostics/logs` | ... | ... | ... | `api.py` | `App.tsx` | ... |
 
@@ -52,6 +55,7 @@ When adding a new feature or file, determine its placement using the following a
 ### Persistent State
 | Path | Schema/Version | Writer | Readers | Migration/Rollback | Test |
 |---|---|---|---|---|---|
+| `languages.json` under the daemon config directory | `{audio, subtitles}` using canonical three-letter codes | `CastService.set_languages` | `CastService` at startup | Missing or invalid files fall back to supported `default_language`, then English. Older builds ignore this file. | `test_playback_languages.py` |
 | `~/.config/castcast/new_queue.json` | JSON | `service.py` | `service.py` | ... | ... |
 
 ### Native Plugins
@@ -62,7 +66,14 @@ When adding a new feature or file, determine its placement using the following a
 ### Receiver Contract
 | Sender Producer | Receiver Consumer | Payload Shape/Defaults | Compatibility Policy | Test |
 |---|---|---|---|---|
-| `supervisor.py` | `index.html` | ... | ... | ... |
+| `supervisor.py` | Shaka demo receiver `07AEE832` | `media.customData.asset.extraConfig.preferredAudioLanguage` and `preferredTextLanguage` default to `en-US` | Preserve the asset configuration and playback parameters on retry. Only text track IDs go into `activeTrackIds` for language selection. | `test_playback_languages.py` |
+| `service.py` | `mediaserver.py` | Prime `/proxy/` URLs carry `audio` alongside the encoded source URL | Each DASH period retains the requested audio language, then English or the first labelled option. Keep unknown groups, video and text. | `test_playback_languages.py` |
+
+#### Playback language changes
+
+The web client reads supported codes from status. Saving defaults writes the pair atomically without issuing a receiver command. Each new Prime load and local queue snapshots the defaults. Existing sessions keep their resolved URLs. Local stream numbers are valid only for the original input. Match audio by ordinal after preparation and map embedded subtitles to served WebVTT IDs.
+
+When changing these contracts, check `languages.py`, `service.py`, `mediaserver.py`, `supervisor.py`, `api.py`, `daemon.ts`, `PlaybackLanguageSettings.tsx` and the local selectors in `App.tsx`. The Android package embeds the same daemon. Run the synchronization check, daemon tests, frontend tests and web build. Verify actual TV behavior separately using the device checklist in `daemon/README.md`.
 
 ### Build Artifacts
 | Source | Output | Generation Command | Whether Committed | Freshness Check |

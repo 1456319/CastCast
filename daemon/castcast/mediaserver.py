@@ -32,6 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 
 from .probe import FFMPEG
+from .languages import TAGS, select_dash_audio
 
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 TUNNEL_URL_RE = re.compile(r"https://[a-z0-9.-]+\.(?:lhr\.life|lhrtunnel\.pro|lhr\.rocks)(?![a-z0-9]|\.[a-z0-9-])", re.IGNORECASE)
@@ -84,12 +85,12 @@ def detect_lan_ip(target: str = "8.8.8.8") -> str:
         sock.close()
 
 
-def transform_dash_manifest(body_content: str, target_url: str) -> str:
+def transform_dash_manifest(body_content: str, target_url: str, audio_language: str = "eng") -> str:
     """
     In-flight transformation for proxied DASH manifests (e.g. Amazon Prime Video).
 
     1. BaseURL injection: points to original CDN directory so relative URLs resolve.
-    2. Filters non-English audio tracks ONLY, leaving all text/subtitle tracks (in all languages)
+    2. Selects one labelled audio language per period, leaving all text/subtitle tracks (in all languages)
        and video tracks completely intact.
     3. Strips PlayReady ContentProtection entirely.
     4. Wraps bare Widevine protobufs in valid MP4 pssh boxes.
@@ -103,20 +104,8 @@ def transform_dash_manifest(body_content: str, target_url: str) -> str:
     base_url = target_url[:target_url.rfind('/')+1]
     body_content = re.sub(r'(<MPD[^>]*>)', r'\1\n  <BaseURL>' + base_url + r'</BaseURL>', body_content, count=1)
 
-    # 2. Filter non-English audio tracks ONLY (leave all subtitle and video tracks intact)
-    def filter_english_audio(tag: str) -> str:
-        lang_match = re.search(r'lang="([^"]+)"', tag)
-        if lang_match:
-            lang = lang_match.group(1).lower()
-            if not lang.startswith("en"):
-                return ""
-        return tag
-
-    def is_audio_adaptation_set(tag: str) -> bool:
-        has_audio = 'contentType="audio"' in tag or 'mimeType="audio/' in tag or 'mimeType="audio"' in tag
-        has_text = any(t in tag for t in ['contentType="text"', 'contentType="subtitle"', 'mimeType="text"', 'text/vtt', 'application/ttml+xml', 'codecs="stpp'])
-        has_video = 'contentType="video"' in tag or 'height=' in tag
-        return has_audio and not has_text and not has_video
+    # Freeze the choice in the proxy URL so retries cannot change languages.
+    body_content, _ = select_dash_audio(body_content, audio_language)
 
     def normalize_segment_durations(adapt_str: str) -> str:
         if "SegmentDurations" not in adapt_str or "SegmentList" not in adapt_str:
@@ -140,11 +129,7 @@ def transform_dash_manifest(body_content: str, target_url: str) -> str:
 
     def process_adaptation_set(match):
         tag = match.group(0)
-        if is_audio_adaptation_set(tag):
-            tag = filter_english_audio(tag)
-        if tag:
-            tag = normalize_segment_durations(tag)
-        return tag
+        return normalize_segment_durations(tag)
 
     body_content = re.sub(
         r'<(?:\w+:)?AdaptationSet[^>]*>.*?</(?:\w+:)?AdaptationSet>',
@@ -667,7 +652,8 @@ class _Handler(BaseHTTPRequestHandler):
                     if "peacock" in target_url.lower() or "skyott" in target_url.lower():
                         body_content = transform_peacock_dash_manifest(body_content, target_url)
                     else:
-                        body_content = transform_dash_manifest(body_content, target_url)
+                        audio = query.get("audio", ["eng"])[0]
+                        body_content = transform_dash_manifest(body_content, target_url, audio if audio in TAGS else "eng")
                     final_body = body_content.encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", content_type)
@@ -1201,11 +1187,16 @@ class MediaServer:
             return True
         return False
 
-    def get_proxied_url(self, raw_url: str) -> str:
+    def get_proxied_url(self, raw_url: str, *, audio: str | None = None) -> str:
         """Return local /proxy/?url=... endpoint for a remote URL."""
         import base64
         encoded = base64.b64encode(raw_url.encode("utf-8")).decode("utf-8")
-        return f"http://{self.lan_ip}:{self.port}/proxy/?url={encoded}"
+        params = {"url": encoded}
+        if audio is not None:
+            params["audio"] = audio
+        # A literal '+' would be parsed as a space. Keep legacy Base64 padding.
+        query = urllib.parse.urlencode(params, safe="=/")
+        return f"http://{self.lan_ip}:{self.port}/proxy/?{query}"
 
     def url_for(self, path: str) -> str:
         """Build a servable URL for an absolute path inside one of our roots."""

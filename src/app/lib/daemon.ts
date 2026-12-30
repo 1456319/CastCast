@@ -139,7 +139,14 @@ export interface CastState {
   has_text_tracks?: boolean;
 }
 
+export interface PlaybackLanguages {
+  audio: string;
+  subtitles: string;
+  choices: Record<string, string>;
+}
+
 export interface Status {
+  languages?: PlaybackLanguages;
   connected: boolean;
   amazon_authenticated?: boolean;
   device: { host: string; friendly_name: string; model: string; is_ultra: boolean } | null;
@@ -217,6 +224,8 @@ const post = <T,>(path: string, payload?: unknown) =>
 
 export const daemon = {
   status: () => request<Status>("/status"),
+  setLanguages: (audio: string, subtitles: string) =>
+    post<PlaybackLanguages>("/languages", { audio, subtitles }),
   health: (signal?: AbortSignal) => request<HealthReport>("/health", { signal }),
   amazonAuthStart: () => request<DeviceCode & { code_data?: DeviceCode }>("/amazon/auth", { signal: AbortSignal.timeout(15000) }),
   amazonAuthPoll: (pub: string, priv: string, signal: AbortSignal) =>

@@ -9,10 +9,12 @@ from __future__ import annotations
 import collections
 import hashlib
 import importlib.util
+import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Callable, Dict, List, Optional
@@ -23,9 +25,10 @@ from .peacock_drm import extract_variant_id, fetch_peacock_manifest
 from .channel import DEFAULT_TEXT_TRACK_STYLE
 from .discovery import CastDevice, DeviceCache, resolve
 from .mediaserver import MediaServer, guess_mime
+from .languages import Languages, TAGS, select_dash_audio
 from .opensubtitles import download_best, language3
 from .probe import FFMPEG, MediaInfo, ProbeError, have_ffmpeg, have_ffprobe, probe
-from .supervisor import State, Supervisor
+from .supervisor import MediaSession, State, Supervisor
 from .metadata import TMDBClient, parse_filename, resolve_title, parse_intent_url, resolve_amazon_media_info
 from .subtitles_remote import (
     LANGUAGE_NAMES,
@@ -145,6 +148,16 @@ class CastService:
         self._remuxer = remux.Remuxer(on_update=self._on_remux_update)
         self._remux_thread: Optional[threading.Thread] = None
         self.default_language = language3(config.get("default_language") or "eng")
+        initial = self.default_language if self.default_language in TAGS else "eng"
+        self.languages = Languages(initial, initial)
+        self.language_path = get_config_path("languages.json")
+        try:
+            with open(self.language_path, encoding="utf-8") as saved:
+                self.languages = Languages.parse(json.load(saved))
+        except FileNotFoundError:
+            pass
+        except (ValueError, OSError) as exc:
+            self.log(f"Ignoring unreadable playback preferences: {exc}", "warn")
         self.opensubtitles_api_key = self._config_value(
             "opensubtitles_api_key",
             "OPENSUBTITLES_API_KEY",
@@ -158,6 +171,7 @@ class CastService:
             "SUBDL_API_KEY",
         )
         self._queued_for_later = set()
+        self._queued_languages: dict[str, Languages] = {}
         self._current_scavenged_tracks: List[dict] = []
         self._queue_item_scavenged: dict[str, list[dict]] = {}
         self._current_source_type: str = "local"
@@ -172,7 +186,6 @@ class CastService:
         self.amazon_queue = []
         if os.path.exists(self.amazon_queue_path):
             try:
-                import json
                 with open(self.amazon_queue_path, "r") as f:
                     self.amazon_queue = json.load(f)
             except Exception as e:
@@ -182,14 +195,29 @@ class CastService:
         self.resume_state = {}
         if os.path.exists(self.resume_state_path):
             try:
-                import json
                 with open(self.resume_state_path, "r") as f:
                     self.resume_state = json.load(f)
             except Exception as e:
                 self.log(f"Failed to load resume_state: {e}", "warn")
 
+    def set_languages(self, data: dict) -> dict:
+        """Save both defaults atomically. A live session owns its original choices."""
+        choices = Languages.parse(data)
+        directory = os.path.dirname(self.language_path)
+        with self._lock:
+            os.makedirs(directory, exist_ok=True)
+            tmp = tempfile.NamedTemporaryFile(dir=directory, mode="w", delete=False)
+            try:
+                with tmp:
+                    json.dump({"audio": choices.audio, "subtitles": choices.subtitles}, tmp)
+                os.replace(tmp.name, self.language_path)
+            finally:
+                if os.path.exists(tmp.name):
+                    os.unlink(tmp.name)
+            self.languages = choices
+        return choices.status()
+
     def save_amazon_queue(self):
-        import json
         with self._lock:
             os.makedirs(os.path.dirname(self.amazon_queue_path), exist_ok=True)
             try:
@@ -301,36 +329,42 @@ class CastService:
         """
         while not self._stop.wait(5.0):
             try:
-                if self.supervisor:
-                    session = self.supervisor._session  # noqa: SLF001
-                    
+                supervisor = self.supervisor
+                session = supervisor._session if supervisor else None
+                if supervisor:
                     # save resume state
-                    if session and session.source_path and self.supervisor.status:
-                        pos = self.supervisor.status.position
+                    if session and session.source_path and supervisor.status:
+                        pos = supervisor.status.position
                         if pos and pos > 10.0:
                             self.resume_state[session.source_path] = pos
                             try:
-                                import json
                                 with open(self.resume_state_path, "w") as f:
                                     json.dump(self.resume_state, f)
                             except Exception as e:
                                 self.log(f"Failed to save resume_state: {e}", "warn")
 
-                if self.media_server.refresh_lan_ip() and self.supervisor:
-                    if session and session.source_path:
-                        self.log("LAN address changed mid-cast; re-issuing LOAD "
-                                 "with the new media URL", "warn")
-                        self.supervisor.load(
-                            self.media_server.url_for(session.source_path),
-                            content_type=session.content_type,
-                            title=session.title,
-                            duration=session.duration,
-                            source_path=session.source_path,
-                            tracks=session.tracks,
-                            active_track_ids=session.active_track_ids,
-                        )
+                if self.media_server.refresh_lan_ip() and supervisor and session:
+                    if supervisor is self.supervisor and session is supervisor._session:
+                        self._refresh_media_address(supervisor, session)
             except Exception as exc:  # noqa: BLE001
                 self.log(f"watchdog: {exc}", "warn")
+
+    def _refresh_media_address(self, supervisor: Supervisor, session: MediaSession) -> None:
+        # source_path is the original file or provider page. The actual media
+        # URL points at the selected remux or a language-specific manifest.
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(session.url)
+        server = self.media_server
+        if (parsed.scheme != "http" or parsed.port != server.port or
+                not parsed.path.startswith((f"/{server.root_token}/", "/proxy/"))):
+            return
+        old = f"http://{parsed.netloc}/"
+        new = f"http://{server.lan_ip}:{server.port}/"
+        if old == new:
+            return
+
+        supervisor.refresh_media_address(session, old, new)
 
     # -- devices -----------------------------------------------------------
 
@@ -377,6 +411,7 @@ class CastService:
             "connected": bool(self.supervisor),
             "device": self.device.to_dict() if self.device else None,
             "amazon_authenticated": self._amazon_authenticated(),
+            "languages": self.languages.status(),
             "media_server": {
                 "base_url": self.media_server.base_url,
                 "lan_ip": self.media_server.lan_ip,
@@ -592,12 +627,14 @@ class CastService:
                          + (f": {job.error}" if job.error else ""), level)
         self._emit("remux", job.to_dict())
 
-        if job.state == "done" and job.plan and job.plan.input_path in self._queued_for_later:
-            self._queued_for_later.remove(job.plan.input_path)
-            if self.supervisor and self.supervisor._state.value != "disconnected":
-                self._insert_queued_item(job.plan.input_path)
+        if job.state in ("done", "failed", "cancelled") and job.plan and job.plan.input_path in self._queued_for_later:
+            path = job.plan.input_path
+            self._queued_for_later.discard(path)
+            languages = self._queued_languages.pop(path, self.languages)
+            if job.state == "done" and self.supervisor and self.supervisor._state.value != "disconnected":
+                self._insert_queued_item(path, languages)
 
-    def _insert_queued_item(self, path: str) -> None:
+    def _insert_queued_item(self, path: str, languages: Languages) -> None:
         report = self.preflight(path)
         verdict = report.get("verdict")
         target = path
@@ -611,9 +648,11 @@ class CastService:
                 return
 
         info = report.get("media") or {}
-        target, language_note = self._target_for_default_language(target, info)
-        if language_note:
-            self.log(language_note, "debug")
+        try:
+            target = self._queue_audio_target(path, target, info, languages)
+        except (OSError, ValueError, ProbeError, subprocess.TimeoutExpired) as exc:
+            self.log(f"queue_insert: audio selection failed for {path}: {exc}", "warn")
+            return
 
         try:
             url = self.media_server.url_for(target)
@@ -623,7 +662,7 @@ class CastService:
 
         title = resolve_title(path)
         scavenged = self._scavenge_all_local_subtitles(path, info)
-        tracks, active_track_ids = self._tracks_for_load(scavenged)
+        tracks, active_track_ids = self._tracks_for_load(scavenged, languages.subtitles)
 
         item = {
             "autoplay": True,
@@ -652,6 +691,8 @@ class CastService:
             item["activeTrackIds"] = active_track_ids
 
         if self.supervisor:
+            with self._lock:
+                self._queue_item_scavenged[path] = scavenged
             self.supervisor.queue_insert(item)
 
     # -- casting -----------------------------------------------------------
@@ -797,9 +838,7 @@ class CastService:
             if headers:
                 self.log(f"Applying persistent ruleset headers for {path}")
                 self.media_server.register_intercept(path, headers)
-                import base64
-                encoded = base64.b64encode(path.encode("utf-8")).decode("utf-8")
-                path = f"http://{self.media_server.lan_ip}:{self.media_server.port}/proxy/?url={encoded}"
+                path = self.media_server.get_proxied_url(path)
                 # We skip yt-dlp for proxied streams
             else:
                 if not have_ytdlp():
@@ -1045,11 +1084,14 @@ class CastService:
                 return {**report, "error": "file needs conversion before casting",
                         "requires_confirmation": True}
 
+        languages = self.languages
         original_info = report.get("media") or {}
         info = probe(target).to_dict() if target != path else original_info
-        target, language_note = self._target_for_default_language(target, info)
-        if language_note:
-            self.log(language_note, "debug")
+        try:
+            target, audio_language = self._audio_target(
+                target, info, languages.audio, original_info, audio_index)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            return {"error": f"Audio selection failed: {exc}"}
 
         if hasattr(self.media_server, "add_root"):
             if os.path.isfile(path):
@@ -1078,7 +1120,14 @@ class CastService:
             tracks, _ = self._tracks_for_load(scavenged_tracks)
             active_track_ids = [selected_id]
         else:
-            tracks, active_track_ids = self._tracks_for_load(scavenged_tracks)
+            tracks, active_track_ids = self._tracks_for_load(scavenged_tracks, languages.subtitles)
+            if subtitle_index is not None:
+                # Source stream indices are unrelated to the receiver's text IDs.
+                mapped = next((t for t in scavenged_tracks if t.get("source_index") == subtitle_index), None)
+                if (type(subtitle_index) is not int or not mapped or
+                        not any(t["trackId"] == mapped["track_id"] for t in tracks)):
+                    return {"error": "Selected subtitle could not be served as WebVTT. Choose another track."}
+                active_track_ids = [mapped["track_id"]]
 
         with self._lock:
             self._current_scavenged_tracks = scavenged_tracks
@@ -1103,12 +1152,8 @@ class CastService:
             poster_url = ""
             backdrop_url = ""
 
-        if subtitle_index is not None:
-            active_track_ids = [subtitle_index]
-
-        if audio_index is not None:
-            active_track_ids.append(audio_index)
-
+        text_language = next((t["language"] for t in tracks if t["trackId"] in active_track_ids),
+                             languages.subtitles)
         content_type = self._get_content_type(target, info)
         resume_pos = max(0.0, self.resume_state.get(path, 0.0) - 10.0)
 
@@ -1124,6 +1169,8 @@ class CastService:
             tracks=tracks,
             active_track_ids=active_track_ids,
             license_url=license_url,
+            audio_language=TAGS.get(audio_language, audio_language),
+            text_language=TAGS.get(text_language, text_language),
             position=resume_pos
         )
 
@@ -1137,8 +1184,8 @@ class CastService:
     def _cast_amazon(self, path: str, title: Optional[str] = None, resume_pos: Optional[float] = None, manifest_text: Optional[str] = None) -> dict:
         import urllib.parse
         import urllib.request
-        import base64
         from . import amazon_drm
+        languages = self.languages
 
         self.log(f"DEBUG-ONLY: _cast_amazon processing path: {path}", "debug")
         with self._lock:
@@ -1182,8 +1229,7 @@ class CastService:
         self.log(f"Detected Amazon Title ID: {title_id} ({title})")
         amazon_data = amazon_drm.fetch_amazon_4k_manifest(title_id)
 
-        encoded_url = base64.b64encode(amazon_data["mpd_url"].encode("utf-8")).decode("utf-8")
-        proxied_path = f"http://{self.media_server.lan_ip}:{self.media_server.port}/proxy/?url={encoded_url}"
+        proxied_path = self.media_server.get_proxied_url(amazon_data["mpd_url"], audio=languages.audio)
         self.log(f"Amazon 4K Manifest (Proxied): {proxied_path}")
 
         self.media_server.drm_tokens[f"amazon_{title_id}"] = {
@@ -1224,7 +1270,13 @@ class CastService:
                 self.log(f"Error parsing MPD subtitles: {exc}", "warn")
                 tracks = []
 
-        caf_tracks, active_track_ids = self._tracks_for_load(tracks)
+        caf_tracks, active_track_ids = self._tracks_for_load(tracks, languages.subtitles)
+        # Shaka and the proxy must agree, even when an episode lacks the dub.
+        if isinstance(manifest_text, bytes):
+            manifest_text = manifest_text.decode("utf-8", "replace")
+        _, audio_language = select_dash_audio(manifest_text or "", languages.audio)
+        if audio_language != languages.audio:
+            self.log(f"Prime audio {languages.audio} unavailable, using {audio_language}", "warn")
 
         content_type = "application/dash+xml"
         if resume_pos is None:
@@ -1252,6 +1304,8 @@ class CastService:
             license_url=license_url,
             position=resume_pos,
             tracks=caf_tracks,
+            audio_language=TAGS.get(audio_language, audio_language),
+            text_language=TAGS[languages.subtitles],
             active_track_ids=active_track_ids
         )
         return {"casting": True, "url": proxied_path, "drm": True}
@@ -1324,6 +1378,7 @@ class CastService:
         if not self.supervisor:
             return {"error": "not connected to a device"}
 
+        languages = self.languages
         items = []
         item_scavenged = []
         skipped = 0
@@ -1342,14 +1397,24 @@ class CastService:
                 else:
                     self.log(f"queue: preparing {os.path.basename(path)} for later queueing")
                     self._queued_for_later.add(path)
-                    self.prepare(path)
+                    self._queued_languages[path] = languages
+                    result = self.prepare(path)
+                    if isinstance(result, dict) and result.get("error"):
+                        self._queued_for_later.discard(path)
+                        self._queued_languages.pop(path, None)
+                        self.log(f"queue: {result['error']}", "warn")
+                        skipped += 1
+                        continue
                     preparing += 1
                     continue
 
             info = report.get("media") or {}
-            target, language_note = self._target_for_default_language(target, info)
-            if language_note:
-                self.log(language_note, "debug")
+            try:
+                target = self._queue_audio_target(path, target, info, languages)
+            except (OSError, ValueError, ProbeError, subprocess.TimeoutExpired) as exc:
+                self.log(f"queue: audio selection failed for {path}: {exc}", "warn")
+                skipped += 1
+                continue
 
             try:
                 url = self.media_server.url_for(target)
@@ -1360,7 +1425,7 @@ class CastService:
 
             title = resolve_title(path)
             scavenged = self._scavenge_all_local_subtitles(path, info)
-            tracks, active_track_ids = self._tracks_for_load(scavenged)
+            tracks, active_track_ids = self._tracks_for_load(scavenged, languages.subtitles)
 
             item = {
                 "autoplay": True,
@@ -1407,39 +1472,56 @@ class CastService:
         self.supervisor.queue_load(items)
         return {"queued": len(items), "skipped": skipped, "preparing": preparing}
 
-    def _target_for_default_language(self, target: str, info: dict) -> tuple[str, str]:
+    def _queue_audio_target(self, path: str, target: str, info: dict, languages: Languages) -> str:
+        if len(info.get("audio") or []) < 2:
+            return target
+        actual = probe(target).to_dict() if target != path else info
+        return self._audio_target(target, actual, languages.audio, info)[0]
+
+    def _audio_target(self, target: str, info: dict, preferred: str, original: dict,
+                      requested: Optional[int] = None) -> tuple[str, str]:
         audio = info.get("audio") or []
-        if len(audio) < 2:
-            return target, ""
-        preferred = self.default_language
-        selected = self._first_stream_for_language(audio, preferred)
+        if requested is not None:
+            # Preparation maps 0:a in order, but removing subtitles renumbers
+            # the streams. Never apply an original index to the prepared file.
+            source = original.get("audio") or []
+            ordinal = next((i for i, a in enumerate(source) if a.get("index") == requested), None)
+            if type(requested) is not int or ordinal is None or len(source) != len(audio):
+                raise ValueError("The selected audio stream is unavailable. Scan the file again.")
+            selected = audio[ordinal]
+        else:
+            selected = self._first_stream_for_language(audio, preferred)
+            if not selected:
+                selected = self._first_stream_for_language(audio, "eng") or (audio[0] if audio else None)
         if not selected:
-            langs = ", ".join(a.get("language") or "und" for a in audio)
-            return (
-                target,
-                f"no {preferred} audio track found; receiver will use source default ({langs})",
-            )
-        if audio.index(selected) == 0:
-            return target, f"{preferred} audio is already the first/default track"
+            return target, preferred
+        lang = language3(selected.get("language"), "und")
+        if lang == "und":
+            lang = preferred
+        if len(audio) == 1 or (requested is None and audio[0] is selected and lang == "eng"):
+            # Keep the established English-first fast path for large files.
+            return target, lang
         if not have_ffmpeg():
-            return (
-                target,
-                f"{preferred} audio is track {selected.get('index')}, "
-                "but ffmpeg is unavailable for default-track remux",
-            )
-        out = self._language_output_path(target, preferred)
+            raise ValueError("FFmpeg is required to isolate the selected audio track.")
+        video = (info.get("video") or [{}])[0]
+        stream = selected["index"]
+        out = self._language_output_path(target, f"{lang}.{stream}")
         if not os.path.exists(out) or os.path.getmtime(out) < os.path.getmtime(target):
-            cmd = self._default_audio_remux_command(target, selected, out)
-            self.log(
-                f"remuxing to make {preferred} audio the default track: {' '.join(cmd)}",
-                "debug",
-            )
-            proc = subprocess.run(cmd, capture_output=True, timeout=900, check=False)
-            if proc.returncode != 0:
-                detail = proc.stderr.decode("utf-8", "replace").strip().splitlines()
-                reason = detail[-1] if detail else proc.returncode
-                return target, f"default-language remux failed: {reason}"
-        return out, f"using remuxed default-{preferred} audio file: {os.path.basename(out)}"
+            # Only expose a complete output, even on timeout or low storage.
+            fd, tmp = tempfile.mkstemp(dir=self.work_dir, suffix=".mp4")
+            os.close(fd)
+            try:
+                cmd = self._default_audio_remux_command(target, selected, tmp, video.get("codec"))
+                proc = subprocess.run(cmd, capture_output=True, timeout=900, check=False)
+                if proc.returncode or not os.path.getsize(tmp):
+                    detail = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+                    raise ValueError(detail[-1] if detail else "FFmpeg did not produce a playable file")
+                os.replace(tmp, out)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        self.log(f"Using audio stream {stream} ({lang}), video copied", "debug")
+        return out, lang
 
     def _first_stream_for_language(
         self,
@@ -1449,14 +1531,22 @@ class CastService:
         forced: Optional[bool] = None,
     ) -> Optional[dict]:
         for stream in streams:
-            if language3(stream.get("language") or "") != language:
+            if language3(stream.get("language"), "und") != language:
                 continue
             if forced is not None and bool(stream.get("forced")) != forced:
                 continue
             return stream
         return None
 
-    def _default_audio_remux_command(self, source: str, audio: dict, output: str) -> list:
+    def _default_audio_remux_command(self, source: str, audio: dict, output: str,
+                                     video_codec: str = "") -> list:
+        codec = audio.get("codec")
+        audio_args = ["-c:a", "copy"]
+        if codec not in capability.NATIVE_AUDIO_CODECS and codec not in capability.PASSTHROUGH_AUDIO_CODECS:
+            channels = audio.get("channels") or 2
+            audio_args = ["-c:a", "aac", "-b:a", "640k" if channels > 2 else "192k"]
+            if channels > 6:
+                audio_args += ["-ac", "6"]
         return [
             FFMPEG,
             "-hide_banner",
@@ -1467,8 +1557,9 @@ class CastService:
             "0:v:0",
             "-map",
             f"0:{audio.get('index')}",
-            "-c",
-            "copy",
+            "-c:v", "copy",
+            *(["-tag:v", "hvc1"] if video_codec == "hevc" else []),
+            *audio_args,
             "-sn",
             "-dn",
             "-map_chapters",
@@ -1694,6 +1785,8 @@ class CastService:
                         "label": label,
                         "vtt_path": out_path,
                         "source": "embedded",
+                        "source_index": idx,
+                        "forced": bool(sub.get("forced")),
                     })
                     seen_paths.add(out_path)
                     track_id += 1
@@ -1812,6 +1905,7 @@ class CastService:
                     "label": label,
                     "vtt_path": vtt_path,
                     "source": "sidecar",
+                    "forced": "forced" in extra.lower(),
                 })
                 seen_paths.add(vtt_path)
                 track_id += 1
@@ -1845,6 +1939,7 @@ class CastService:
         caf_tracks = []
         active_track_ids: list[int] = []
         default_active_id = None
+        default_forced = False
 
         for t in tracks:
             track_id = t.get("track_id", t.get("trackId"))
@@ -1870,8 +1965,11 @@ class CastService:
                 "language": lang,
                 "subtype": "SUBTITLES",
             })
-            if lang == "eng" and default_active_id is None:
-                default_active_id = track_id
+            if language3(lang, "und") == (language or self.languages.subtitles):
+                forced = bool(t.get("forced")) or "forced" in (t.get("role") or "").lower()
+                if default_active_id is None or (default_forced and not forced):
+                    default_active_id = track_id
+                    default_forced = forced
 
         if default_active_id is not None:
             active_track_ids = [default_active_id]
@@ -1886,27 +1984,21 @@ class CastService:
         if isinstance(track_id, bool):
             return {"error": f"invalid track_id: {track_id}"}
 
-        if track_id is None:
-            self.supervisor.set_active_tracks([])
-            return {"active_track_ids": []}
-
         try:
-            tid = int(track_id)
+            tid = 0 if track_id is None else int(track_id)
         except (ValueError, TypeError):
             return {"error": f"invalid track_id: {track_id}"}
 
-        if tid == 0:
-            self.supervisor.set_active_tracks([])
-            return {"active_track_ids": []}
+        if tid:
+            with self._lock:
+                valid_ids = {t["track_id"] for t in self._current_scavenged_tracks if "track_id" in t}
+            if tid not in valid_ids:
+                return {"error": f"track_id {tid} not found in available tracks"}
 
-        with self._lock:
-            valid_ids = {t["track_id"] for t in self._current_scavenged_tracks if "track_id" in t}
-        if tid not in valid_ids:
-            self.log(f"DEBUG-ONLY: subtitle track_id {tid} not found in available tracks: {valid_ids}", "warn")
-            return {"error": f"track_id {tid} not found in available tracks"}
-
-        self.supervisor.set_active_tracks([tid])
-        return {"active_track_ids": [tid]}
+        requested = [tid] if tid else []
+        if self.supervisor.set_active_tracks(requested) is None:
+            return {"error": "Subtitle change was not sent. Wait for playback to start and try again."}
+        return {"active_track_ids": requested}
 
     def get_available_subtitles(self) -> dict:
         active_track_ids = []
@@ -1953,7 +2045,7 @@ class CastService:
                 opensubtitles_api_key=getattr(self, "opensubtitles_api_key", ""),
                 opensubtitles_token=getattr(self, "opensubtitles_token", ""),
             )
-            langs = languages or ([self.default_language] if getattr(self, "default_language", None) else None)
+            langs = languages or [self.languages.subtitles]
             return client.search(imdb_id=imdb_id, query=q, languages=langs)
 
         return []
@@ -2057,6 +2149,8 @@ class CastService:
                     license_url=getattr(session, "license_url", ""),
                     tracks=caf_tracks,
                     active_track_ids=[new_track_id],
+                    audio_language=session.audio_language,
+                    text_language=TAGS.get(lang3, lang3),
                     position=current_pos,
                 )
             else:
@@ -2206,9 +2300,7 @@ class CastService:
             self.media_server.register_intercept(url, headers)
 
             # Auto-cast the proxied stream!
-            import base64
-            encoded = base64.b64encode(url.encode("utf-8")).decode("utf-8")
-            proxy_url = f"http://{self.media_server.lan_ip}:{self.media_server.port}/proxy/?url={encoded}"
+            proxy_url = self.media_server.get_proxied_url(url)
 
             if getattr(self, "supervisor", None):
                 self.log(f"Discovery: Routing intercepted stream through local proxy to TV...", "info")

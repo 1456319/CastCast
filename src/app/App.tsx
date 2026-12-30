@@ -38,6 +38,7 @@ import { PreflightPanel } from "./components/preflight-panel";
 import SubtitlesDrawer from "./components/SubtitlesDrawer";
 import { getSharedUrl, isNativeAndroid, listenForSharedUrl, stopNativeDaemon } from "./lib/native-daemon";
 import { PermissionRequisitions } from "./components/PermissionRequisitions";
+import { PlaybackLanguageSettings } from "./components/PlaybackLanguageSettings";
 import { AmazonAuthCard } from "./components/AmazonAuthCard";
 import { DiscoveryBrowser } from "./lib/discovery-browser";
 import { SeekController } from "./lib/seek-controller";
@@ -648,6 +649,14 @@ export default function App() {
 
         {status && <AmazonAuthCard authenticated={!!status.amazon_authenticated}
           publicUrl={status.media_server.public_url} onAuthenticated={refreshStatus} />}
+
+        {status?.languages && (
+          <PlaybackLanguageSettings
+            key={status.languages.audio + "/" + status.languages.subtitles}
+            value={status.languages}
+            onSaved={(languages) => setStatus((prev) => prev && { ...prev, languages })}
+          />
+        )}
 
         {/* transport */}
         {live && cast && (

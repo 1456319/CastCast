@@ -431,6 +431,7 @@ class TestRemoteSubtitlesServiceAndApi(unittest.TestCase):
         self.svc.supervisor._session.source_path = "/media/test.mp4"
         self.svc.supervisor._session.autoplay = True
         self.svc.supervisor._session.license_url = "http://fake/license"
+        self.svc.supervisor._session.audio_language = "ja"
 
         res = self.svc.fetch_and_activate_remote_subtitle("deu", "manual", "http://example.com/de.vtt")
         self.assertEqual(res["track_id"], 2)
@@ -446,6 +447,8 @@ class TestRemoteSubtitlesServiceAndApi(unittest.TestCase):
             source_path="/media/test.mp4",
             autoplay=True,
             license_url="http://fake/license",
+            audio_language="ja",
+            text_language="de",
             tracks=caf_tracks,
             active_track_ids=[2],
             position=42.5,
