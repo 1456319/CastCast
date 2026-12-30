@@ -218,6 +218,11 @@ class _Handler(BaseHTTPRequestHandler):
                                        body.get("friendly_name", "")))
             elif route == "/disconnect":
                 self._json(svc.disconnect())
+            elif route == "/languages":
+                try:
+                    self._json(svc.set_languages(body))
+                except ValueError as exc:
+                    self._json({"error": str(exc)}, 400)
             elif route == "/queue":
                 paths = body.get("paths")
                 if not paths or not isinstance(paths, list):
@@ -435,6 +440,7 @@ _ROUTES = {
     "POST /connect": "{host, port?}",
     "POST /disconnect": "",
     "POST /cast": "{path, allow_unsafe?, auto_prepare?}",
+    "POST /languages": "{audio, subtitles} save defaults for subsequent loads",
     "POST /queue": "{paths} queue a list of castable media",
     "POST /subtitles/select": "{track_id} switch subtitle track via EDIT_TRACKS_INFO (null to disable)",
     "POST /subtitles/remote/fetch": "{url, language?, type?} fetch remote subtitle and activate via EDIT_TRACKS_INFO",

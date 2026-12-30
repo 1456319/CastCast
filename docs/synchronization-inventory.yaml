@@ -210,3 +210,16 @@ files:
     role: permission-requisitions
     boundaries:
     - android-bridge
+  daemon/castcast/languages.py:
+    section: media-routing
+    role: playback-languages
+    boundaries:
+    - core-service
+    - config-state
+    - cast-sender-receiver
+  src/app/components/PlaybackLanguageSettings.tsx:
+    section: web-client
+    role: playback-language-settings
+    boundaries:
+    - api-contract
+    - config-state

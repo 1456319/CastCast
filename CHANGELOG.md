@@ -2,6 +2,15 @@
 
 All notable changes to CastCast are documented in this file.
 
+## [Unreleased]
+
+### Playback languages
+
+- Save audio and subtitle defaults independently for future Prime Video and local casts. Existing playback continues when preferences change.
+- Keep one labelled audio language per DASH period, with a fallback when the requested dub is absent. Preserve video, text and uncertain audio groups.
+- Honor explicit local stream choices, copy the video during language remuxing and translate embedded subtitle indices to served text IDs. Report subtitle edits that could not be sent.
+- Keep the selected media and subtitle URLs when the phone's LAN address changes. Check proxy and receiver behavior with `daemon/tests/test_castcast/test_playback_languages.py`.
+
 ## [2.05] - 2026-11-22
 
 ### Added

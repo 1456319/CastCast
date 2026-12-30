@@ -94,6 +94,8 @@ class MediaSession:
     # Widevine license server URL for DRM-protected streams. Passed to the
     # Chromecast receiver via customData.asset.licenseServers.
     license_url: str = ""
+    audio_language: str = "en-US"
+    text_language: str = "en-US"
 
     @property
     def content_id(self) -> str:
@@ -200,7 +202,8 @@ class Supervisor:
              subtitle: str = "", poster_url: str = "", backdrop_url: str = "",
              duration: float = 0.0, source_path: str = "", autoplay: bool = True,
              tracks: Optional[list] = None, active_track_ids: Optional[list] = None,
-             license_url: str = "", position: float = 0.0) -> None:
+             license_url: str = "", position: float = 0.0, *,
+             audio_language: str = "en-US", text_language: str = "en-US") -> None:
         """Queue a LOAD.  Safe to call before the link is even up."""
         with self._lock:
             self._media_session_id = None
@@ -210,7 +213,8 @@ class Supervisor:
                                          duration=duration, source_path=source_path,
                                          position=position, autoplay=autoplay, tracks=tracks or [],
                                          active_track_ids=active_track_ids or [],
-                                         license_url=license_url)
+                                         license_url=license_url, audio_language=audio_language,
+                                         text_language=text_language)
             self._pending_restore = True
             self.status.title = title
             self.status.content_url = url
@@ -223,6 +227,34 @@ class Supervisor:
         self._log(f"queued LOAD {title or url}")
         self._try_load()
         self._emit("media", self.snapshot())
+
+    def refresh_media_address(self, session: MediaSession, old: str, new: str) -> None:
+        """Reuse the resolved streams and the normal restore path after a LAN change."""
+        def rebase(url):
+            return new + url[len(old):] if url and url.startswith(old) else url
+
+        def update_tracks(tracks):
+            for track in tracks or []:
+                if track.get("trackContentId"):
+                    track["trackContentId"] = rebase(track["trackContentId"])
+
+        with self._lock:
+            if self._session is not session or self._state in (State.LOAD_FAILED, State.DEAD):
+                return
+            session.url = rebase(session.url)
+            session.license_url = rebase(session.license_url)
+            self.status.content_url = rebase(self.status.content_url)
+            update_tracks(session.tracks)
+            for item in session.queue_items or []:
+                media = item.get("media") or {}
+                if media.get("contentId"):
+                    media["contentId"] = rebase(media["contentId"])
+                update_tracks(media.get("tracks"))
+            if self._state in (State.PLAYING, State.PAUSED):
+                session.autoplay = self._state is State.PLAYING
+            self._pending_restore = True
+        self._log("LAN address changed, restoring the selected audio and text tracks")
+        self._try_load()
 
     def queue_insert(self, item: dict) -> None:
         """Append an item to the current queue."""
@@ -291,16 +323,18 @@ class Supervisor:
 
     def set_active_tracks(self, active_track_ids: list[int]) -> Optional[int]:
         self._log(f"DEBUG-ONLY: Supervisor.set_active_tracks activeTrackIds={active_track_ids}")
+        req_id = self._media_command({
+            "type": "EDIT_TRACKS_INFO",
+            "activeTrackIds": active_track_ids
+        })
+        if req_id is None:
+            return None
         with self._lock:
             self.status.active_track_ids = active_track_ids
             self.status.has_text_tracks = bool(active_track_ids)
             if self._session:
                 self._session.active_track_ids = active_track_ids
                 self._session.has_text_tracks = bool(active_track_ids)
-        req_id = self._media_command({
-            "type": "EDIT_TRACKS_INFO",
-            "activeTrackIds": active_track_ids
-        })
         self._emit("media", self.snapshot())
         return req_id
 
@@ -550,9 +584,9 @@ class Supervisor:
             if "asset" not in custom_data:
                 custom_data["asset"] = {}
             custom_data["asset"]["extraConfig"] = {
-                "preferredTextLanguage": "en-US",
+                "preferredTextLanguage": session.text_language,
                 "preferredTextRole": "caption",
-                "preferredAudioLanguage": "en-US",
+                "preferredAudioLanguage": session.audio_language,
                 "streaming": {
                     "alwaysStreamText": True,
                     "bufferBehind": 15

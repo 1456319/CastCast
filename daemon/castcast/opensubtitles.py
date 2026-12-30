@@ -43,6 +43,11 @@ def language3(value: str | None, default: str = "eng") -> str:
         "zh": "zho", "chinese": "zho",
         "ko": "kor", "korean": "kor",
         "ru": "rus", "russian": "rus",
+        "hi": "hin", "ar": "ara", "pl": "pol", "nl": "nld", "dut": "nld",
+        "sv": "swe", "no": "nor", "da": "dan", "fi": "fin", "el": "ell",
+        "gre": "ell", "tr": "tur", "he": "heb", "th": "tha", "vi": "vie",
+        "id": "ind", "cs": "ces", "cze": "ces", "hu": "hun", "uk": "ukr",
+        "chi": "zho",
     }
     if value in aliases:
         return aliases[value]
